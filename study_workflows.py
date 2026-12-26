@@ -1,11 +1,15 @@
+import logging
 import os
 import json
 import shutil
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+logger = logging.getLogger(__name__)
+
 from PyQt5.QtWidgets import QDialog, QMessageBox, QWidget
 
 from config_utils import (
+    backup_directory_with_timestamp,
     default_condition_ordering,
     get_config_path,
     is_ignored_field_name,
@@ -19,9 +23,9 @@ from config_utils import (
 )
 from data_extraction import find_unmapped_conditions, prepare_data_for_extraction
 from dialogs import BatchParticipantSelectionDialog, OverwriteResolutionDialog, QuestionnaireRow
-from exporters import get_existing_masterfile_pids, readout_batch
+from exporters import MasterfileReadError, get_existing_masterfile_pids, readout_batch
 from mapping_dialogs import edit_condition_ordering_dialog
-from pdf_handler import extract_pdf_form_fields, write_pdf_form_fields
+from pdf_handler import PdfExtractionError, extract_pdf_form_fields, write_pdf_form_fields
 from preview_dialogs import show_batch_extraction_preview_dialog, show_batch_generation_prefill_dialog
 
 
@@ -31,7 +35,11 @@ def get_expected_system_fields(questionnaire_rows: List[QuestionnaireRow]) -> Se
         template = row.template_path.strip()
         if not template or not template.lower().endswith('.pdf') or not os.path.isfile(template):
             continue
-        template_fields = extract_pdf_form_fields(template)
+        try:
+            template_fields = extract_pdf_form_fields(template)
+        except PdfExtractionError as exc:
+            logger.error("Template unreadable, its fields cannot be mapped: %s", exc)
+            continue
         if not template_fields:
             continue
 
@@ -151,26 +159,48 @@ def run_generate_folders(
     if not apply_prefill:
         return
 
+    backup_paths: List[str] = []
     for pid in pids_to_process:
         surveys_for_pid = all_generated_pdf_meta.get(pid, [])
         if not surveys_for_pid:
             continue
         participant_folder = os.path.join(target_path, pid)
+        backup_path: Optional[str] = None
         if os.path.exists(participant_folder):
-            shutil.rmtree(participant_folder)
-        os.makedirs(participant_folder, exist_ok=True)
+            # Never delete participant data: rename to a timestamped backup.
+            backup_path = backup_directory_with_timestamp(participant_folder)
+            backup_paths.append(backup_path)
+        try:
+            os.makedirs(participant_folder, exist_ok=True)
+            for filename, template_path in surveys_for_pid:
+                dest_path = os.path.join(participant_folder, filename)
+                shutil.copy2(template_path, dest_path)
+                field_vals = batch_prefill_map.get(f"{pid}::{filename}", {})
+                if field_vals:
+                    write_pdf_form_fields(dest_path, field_vals)
+        except Exception as exc:
+            # Roll back this participant: drop the partial new folder and
+            # restore the backup under its original name.
+            logger.exception("Generation failed for participant %s; rolling back", pid)
+            shutil.rmtree(participant_folder, ignore_errors=True)
+            restored = ""
+            if backup_path and os.path.exists(backup_path):
+                os.rename(backup_path, participant_folder)
+                backup_paths.remove(backup_path)
+                restored = f"\nThe previous folder was restored from backup:\n{backup_path}"
+            QMessageBox.warning(
+                parent, "ERROR",
+                f"Generation failed for participant '{pid}': {exc}{restored}"
+            )
+            return
 
-        for filename, template_path in surveys_for_pid:
-            dest_path = os.path.join(participant_folder, filename)
-            shutil.copy2(template_path, dest_path)
-            field_vals = batch_prefill_map.get(f"{pid}::{filename}", {})
-            if field_vals:
-                write_pdf_form_fields(dest_path, field_vals)
-
-    QMessageBox.information(
-        parent, "Success",
-        f"Successfully generated folders and questionnaires for {len(pids_to_process)} participant(s)!"
-    )
+    message = f"Successfully generated folders and questionnaires for {len(pids_to_process)} participant(s)!"
+    if backup_paths:
+        message += (
+            "\n\nPrevious participant folder(s) were not deleted but moved to backup:\n"
+            + "\n".join(backup_paths)
+        )
+    QMessageBox.information(parent, "Success", message)
 
 
 def run_extract_data(
@@ -184,7 +214,11 @@ def run_extract_data(
     field_mapping: Dict[str, str],
     condition_ordering: Dict[str, Any]
 ) -> Dict[str, Any]:
-    existing_masterfile_pids = get_existing_masterfile_pids(excel_path)
+    try:
+        existing_masterfile_pids = get_existing_masterfile_pids(excel_path)
+    except MasterfileReadError as exc:
+        QMessageBox.warning(parent, "Masterfile Unreadable", str(exc))
+        return condition_ordering
     conflicting_pids = {
         pid for pid in participant_ids
         if pid in existing_masterfile_pids or (pid.isdigit() and str(int(pid)) in existing_masterfile_pids)
@@ -237,11 +271,15 @@ def run_extract_data(
     if not confirmed:
         return condition_ordering
 
-    readout_batch(excel_path, pids_to_extract, edited_data, root_order, field_mapping)
-    QMessageBox.information(
-        parent, "Extraction Complete",
-        f"Successfully extracted {len(pids_to_extract)} participant(s) into masterfile!"
-    )
+    try:
+        log_path = readout_batch(excel_path, pids_to_extract, edited_data, root_order, field_mapping)
+    except MasterfileReadError as exc:
+        QMessageBox.warning(parent, "Masterfile Unreadable", str(exc))
+        return condition_ordering
+    message = f"Successfully extracted {len(pids_to_extract)} participant(s) into masterfile!"
+    if log_path:
+        message += f"\nProvenance log: {log_path}"
+    QMessageBox.information(parent, "Extraction Complete", message)
     return condition_ordering
 
 

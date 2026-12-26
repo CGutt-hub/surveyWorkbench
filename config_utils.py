@@ -4,11 +4,24 @@ import re
 import json
 import shutil
 import tempfile
+import logging
+from datetime import datetime
 from typing import Optional, List, Dict, Any, Set
 from configparser import ConfigParser
 
-from PyQt5.QtWidgets import QTableWidgetItem
-from PyQt5.QtCore import Qt
+logger = logging.getLogger(__name__)
+
+VERSION = "2.1.0"
+__version__ = VERSION
+
+try:
+    from PyQt5.QtWidgets import QTableWidgetItem
+    from PyQt5.QtCore import Qt
+    HAS_PYQT5 = True
+except Exception:  # GUI-free use (tests, headless exporters) must still import.
+    QTableWidgetItem = Any  # type: ignore[assignment,misc]
+    Qt = None  # type: ignore[assignment]
+    HAS_PYQT5 = False
 
 # ==============================================================================
 # CANONICAL FORM FIELD GRAMMAR:
@@ -43,9 +56,30 @@ def new_config_parser() -> ConfigParser:
     return ConfigParser(interpolation=None)
 
 
-def set_item_read_only(item: QTableWidgetItem) -> None:
+def set_item_read_only(item: Any) -> None:
     """Configure a QTableWidgetItem as selectable and enabled, but read-only."""
+    if Qt is None:
+        logger.warning("set_item_read_only called without PyQt5 installed; item left unchanged.")
+        return
     item.setFlags(Qt.ItemFlags(Qt.ItemFlag.ItemIsSelectable) | Qt.ItemFlag.ItemIsEnabled)
+
+
+def backup_directory_with_timestamp(path: str, timestamp: Optional[str] = None) -> str:
+    """Rename *path* to ``<path>.backup-<timestamp>`` instead of deleting it.
+
+    Returns the backup path. Raises OSError if the rename fails, leaving the
+    original directory untouched (rename is atomic on the same filesystem).
+    A numeric suffix is appended deterministically if the name already exists.
+    """
+    stamp = timestamp or datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup = f"{path}.backup-{stamp}"
+    counter = 2
+    while os.path.exists(backup):
+        backup = f"{path}.backup-{stamp}-{counter}"
+        counter += 1
+    os.rename(path, backup)
+    logger.info("Backed up existing folder %s -> %s", path, backup)
+    return backup
 
 
 def decode_pdf_scalar(val: Any) -> str:
@@ -111,13 +145,13 @@ def ensure_config_file_exists() -> str:
             try:
                 shutil.copy2(bundled_cfg, cfg_path)
             except Exception:
-                pass
+                logger.exception("Could not copy bundled config %s to %s", bundled_cfg, cfg_path)
         else:
             try:
                 with open(cfg_path, 'w', encoding='utf-8'):
                     pass
             except Exception:
-                pass
+                logger.exception("Could not create config file %s", cfg_path)
     return cfg_path
 
 
@@ -270,6 +304,11 @@ def load_condition_ordering_from_config(config_name: str) -> Dict[str, Any]:
                             })
                 return {"mode": mode, "mappings": cleaned_mappings}
         except Exception:
+            logger.exception(
+                "Stored condition ordering for profile %r is unreadable; "
+                "falling back to numerical ordering. Fix or re-save the profile.",
+                config_name,
+            )
             return default_condition_ordering()
     return default_condition_ordering()
 
@@ -298,7 +337,16 @@ def load_mapping_from_config(config_name: str) -> Dict[str, str]:
             loaded = json.loads(raw)
             if isinstance(loaded, dict):
                 return {str(k): str(v) for k, v in loaded.items()}
+            logger.error(
+                "Stored field mapping for profile %r is not a JSON object; ignoring it.",
+                config_name,
+            )
         except Exception:
+            logger.exception(
+                "Stored field mapping for profile %r is unreadable; ignoring it. "
+                "Fix or re-save the profile.",
+                config_name,
+            )
             return {}
     return {}
 
@@ -312,3 +360,33 @@ def save_mapping_to_config(config_name: str, mapping: Dict[str, str]) -> None:
         cfg.add_section(config_name)
     cfg.set(config_name, 'field_mapping_json', json.dumps(mapping, ensure_ascii=False))
     write_config_atomically(cfg, get_config_path())
+
+META_SECTION = "__survey_workbench_meta__"
+
+
+def get_last_config_name() -> str:
+    """Return the most recently saved/loaded profile name, or '' if none."""
+    cfg = new_config_parser()
+    try:
+        cfg.read(get_config_path(), encoding='utf-8')
+    except Exception:
+        logger.exception("Could not read config file %s", get_config_path())
+        return ''
+    if cfg.has_section(META_SECTION):
+        return cfg.get(META_SECTION, 'last_config', fallback='').strip()
+    return ''
+
+
+def set_last_config_name(name: str) -> None:
+    """Remember *name* as the profile to auto-load on next start."""
+    if not name:
+        return
+    cfg = new_config_parser()
+    cfg.read(get_config_path(), encoding='utf-8')
+    if not cfg.has_section(META_SECTION):
+        cfg.add_section(META_SECTION)
+    cfg.set(META_SECTION, 'last_config', name)
+    try:
+        write_config_atomically(cfg, get_config_path())
+    except Exception:
+        logger.exception("Could not remember last configuration %r", name)

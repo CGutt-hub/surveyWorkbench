@@ -1,6 +1,9 @@
+import logging
 import os
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
+
+logger = logging.getLogger(__name__)
 
 from config_utils import (
     derive_root_survey_name,
@@ -11,7 +14,7 @@ from config_utils import (
     natural_sort_key,
     strip_pid_from_stem,
 )
-from pdf_handler import extract_condition_from_fields, extract_pdf_form_fields
+from pdf_handler import PdfExtractionError, extract_condition_from_fields, extract_pdf_form_fields, unknown_field_names
 
 
 def get_participant_folder(source_path: str, participant_id: str) -> str:
@@ -74,7 +77,11 @@ def scan_source_for_conditions(source_path: str, configured_names: List[str]) ->
             stem = os.path.splitext(pdf_file)[0]
             clean_type = strip_pid_from_stem(stem, folder_name)
             root_sheet = derive_root_survey_name(clean_type, configured_names)
-            fields = extract_pdf_form_fields(os.path.join(root_dir, pdf_file))
+            try:
+                fields = extract_pdf_form_fields(os.path.join(root_dir, pdf_file))
+            except PdfExtractionError as exc:
+                logger.error("Skipping unreadable PDF while scanning for conditions: %s", exc)
+                continue
             raw_con = extract_condition_from_fields(fields)
             if raw_con:
                 key = (root_sheet.lower(), raw_con.lower())
@@ -94,6 +101,7 @@ def find_unmapped_conditions(
     """Scan selected participants' PDFs and return any (root_sheet, raw_con) lacking a slot order."""
     unmapped: List[Tuple[str, str]] = []
     seen: Set[Tuple[str, str]] = set()
+    read_errors: List[str] = []
 
     for pid in participant_ids:
         participant_folder = get_participant_folder(source_path, pid)
@@ -106,9 +114,14 @@ def find_unmapped_conditions(
         for pdf_file in survey_files:
             pdf_path = os.path.join(participant_folder, pdf_file)
             if pdf_path not in fields_cache:
-                fields_cache[pdf_path] = extract_pdf_form_fields(pdf_path)
+                try:
+                    fields_cache[pdf_path] = extract_pdf_form_fields(pdf_path)
+                except PdfExtractionError as exc:
+                    read_errors.append(str(exc))
+                    continue
             fields = fields_cache[pdf_path]
             if not fields:
+                logger.warning("%s: no PDF form fields found", pdf_path)
                 continue
 
             stem = os.path.splitext(pdf_file)[0]
@@ -124,6 +137,11 @@ def find_unmapped_conditions(
                     seen.add(key)
                     unmapped.append((root_sheet, raw_con))
 
+    if read_errors:
+        raise ValueError(
+            "Some questionnaire PDFs could not be read; nothing was exported:\n"
+            + "\n".join(read_errors)
+        )
     return unmapped
 
 
@@ -149,18 +167,30 @@ def prepare_data_for_extraction(
     parsed_files: List[Tuple[str, str, str, Dict[str, str], str, Optional[int]]] = []
     root_counts: Dict[str, int] = {}
     seen_slots: Dict[Tuple[str, int], str] = {}
+    read_errors: List[str] = []
 
     for pdf_file in survey_files:
         pdf_path = os.path.join(participant_folder, pdf_file)
         if fields_cache is not None and pdf_path in fields_cache:
             fields = fields_cache[pdf_path]
         else:
-            fields = extract_pdf_form_fields(pdf_path)
+            try:
+                fields = extract_pdf_form_fields(pdf_path)
+            except PdfExtractionError as exc:
+                read_errors.append(str(exc))
+                continue
             if fields_cache is not None:
                 fields_cache[pdf_path] = fields
 
         if not fields:
+            logger.warning("%s: no PDF form fields found; file contributes no data", pdf_path)
             continue
+        unknown = unknown_field_names(fields)
+        if unknown:
+            logger.warning(
+                "%s: field(s) outside the canonical grammar, exported verbatim: %s",
+                pdf_file, ", ".join(unknown),
+            )
 
         stem = os.path.splitext(pdf_file)[0]
         clean_type = strip_pid_from_stem(stem, participant_id)
@@ -181,6 +211,11 @@ def prepare_data_for_extraction(
         parsed_files.append((pdf_file, clean_type, root_sheet, fields, raw_con, slot))
         root_counts[root_sheet] = root_counts.get(root_sheet, 0) + 1
 
+    if read_errors:
+        raise ValueError(
+            f"Some questionnaire PDFs for participant '{participant_id}' could not be "
+            f"read; nothing was exported for this participant:\n" + "\n".join(read_errors)
+        )
     if not parsed_files:
         raise ValueError(f"No readable PDF form fields found for participant '{participant_id}'.")
 

@@ -12,13 +12,17 @@ from PyQt5.QtWidgets import (
 
 from config_utils import (
     INVALID_ID_CHARS_PATTERN,
+    META_SECTION,
+    VERSION,
     default_condition_ordering,
     ensure_config_file_exists,
     get_config_path,
+    get_last_config_name,
     load_condition_ordering_from_config,
     load_mapping_from_config,
     new_config_parser,
     save_mapping_to_config,
+    set_last_config_name,
     write_config_atomically,
 )
 from dialogs import MarkdownManualDialog, PdfInspectorDialog, QuestionnaireRow, SaveConfigWindow
@@ -35,7 +39,7 @@ from study_workflows import (
 class MainWindow(QMainWindow):
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Survey Workbench")
+        self.setWindowTitle(f"Survey Workbench {VERSION}")
         ensure_config_file_exists()
 
         self.questionnaire_rows: List[QuestionnaireRow] = []
@@ -219,6 +223,11 @@ class MainWindow(QMainWindow):
         main_widget.setLayout(main_layout)
         self.setCentralWidget(main_widget)
         self.adjustSize()
+
+        # Auto-load the most recently used configuration profile, if any.
+        last_config = get_last_config_name()
+        if last_config:
+            self.ConfigLoad(last_config, announce=False)
 
     def toggleConfigurationContainer(self, checked: bool) -> None:
         self.config_container.setVisible(checked)
@@ -433,7 +442,7 @@ class MainWindow(QMainWindow):
         cfg = new_config_parser()
         cfg.read(get_config_path(), encoding='utf-8')
         for s in cfg.sections():
-            if s == 'PrefillDefaults':
+            if s in ('PrefillDefaults', META_SECTION):
                 continue
             if self.recent_configs_menu is not None:
                 act = QAction(s, self)
@@ -476,12 +485,15 @@ class MainWindow(QMainWindow):
             self.source_path, self.excel_path, self.field_mapping, self.condition_ordering
         )
         self.active_config_name = name
+        set_last_config_name(name)
         QMessageBox.information(self, "Success", f"Configuration snapshot '{name}' saved successfully!")
 
-    def ConfigLoad(self, name: str) -> None:
+    def ConfigLoad(self, name: str, announce: bool = True) -> None:
         data = load_config_profile(name)
         if data is None:
-            return self.error_window("Configuration not found!")
+            if announce:
+                return self.error_window("Configuration not found!")
+            return
         self.target_path = data["target_path"]
         self.target_pathset.setText(self.target_path)
 
@@ -508,7 +520,9 @@ class MainWindow(QMainWindow):
         self.active_config_name = name
         self.field_mapping = data["field_mapping"]
         self.condition_ordering = data["condition_ordering"]
-        QMessageBox.information(self, "Success", f"Configuration snapshot '{name}' loaded successfully!")
+        set_last_config_name(name)
+        if announce:
+            QMessageBox.information(self, "Success", f"Configuration snapshot '{name}' loaded successfully!")
 
     def enterWhatsThisMode(self) -> None:
         QWhatsThis.enterWhatsThisMode()
@@ -537,6 +551,8 @@ class MainWindow(QMainWindow):
 
 
 if __name__ == '__main__':
+    import logging
+    logging.basicConfig(level=logging.WARNING, format='%(levelname)s %(name)s: %(message)s')
     app = QApplication(sys.argv)
     window = MainWindow()
     window.show()

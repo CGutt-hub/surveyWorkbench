@@ -1,19 +1,60 @@
 import os
 import io
+import logging
 import tempfile
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from pypdf import PdfReader, PdfWriter
-from pypdf.generic import ArrayObject, NameObject, create_string_object
+try:
+    from pypdf import PdfReader, PdfWriter
+    from pypdf.generic import ArrayObject, NameObject, create_string_object
+    HAS_PYPDF = True
+except Exception:  # keep module importable GUI-/PDF-free (tests, exporters)
+    PdfReader = PdfWriter = None  # type: ignore[assignment,misc]
+    ArrayObject = NameObject = create_string_object = None  # type: ignore[assignment]
+    HAS_PYPDF = False
 
 from config_utils import (
     UNCHECKED_BUTTON_VALUES,
     decode_pdf_scalar,
+    is_ignored_field_name,
     is_unchecked_button_value,
+    match_canonical_field,
     match_con_field,
     natural_sort_key,
     resolve_pdf_object,
 )
+
+logger = logging.getLogger(__name__)
+
+
+class PdfExtractionError(RuntimeError):
+    """A PDF could not be read; the message always names the file."""
+
+    def __init__(self, pdf_path: str, reason: str) -> None:
+        self.pdf_path = pdf_path
+        super().__init__(f"Could not read PDF form fields from '{pdf_path}': {reason}")
+
+
+def _require_pypdf(pdf_path: str) -> None:
+    if not HAS_PYPDF:
+        raise PdfExtractionError(pdf_path, "'pypdf' is not installed (pip install pypdf).")
+
+
+def unknown_field_names(fields: Dict[str, str]) -> List[str]:
+    """Field names outside the canonical grammar / con / participant_id.
+
+    They are still exported verbatim (versatility for arbitrary PDF forms),
+    but callers should surface them as warnings instead of dropping them
+    silently.
+    """
+    unknown = []
+    for name in fields:
+        if name == 'participant_id' or is_ignored_field_name(name):
+            continue
+        if match_canonical_field(name) or match_con_field(name):
+            continue
+        unknown.append(name)
+    return sorted(unknown, key=natural_sort_key)
 
 
 def _get_writer_root_object(writer: PdfWriter) -> Any:
@@ -29,6 +70,7 @@ def _get_writer_root_object(writer: PdfWriter) -> Any:
 
 def write_pdf_form_fields(pdf_path: str, field_values: Dict[str, Any]) -> None:
     """Write values into PDF form fields and widget appearances safely and atomically."""
+    _require_pypdf(pdf_path)
     with open(pdf_path, "rb") as src_f:
         pdf_bytes = io.BytesIO(src_f.read())
 
@@ -131,15 +173,20 @@ def write_pdf_form_fields(pdf_path: str, field_values: Dict[str, Any]) -> None:
 
 def extract_pdf_form_fields(pdf_path: str) -> Dict[str, str]:
     """Deep extract form fields, radio groups, /Opt values, and widget /AS states."""
+    _require_pypdf(pdf_path)
     try:
         reader = PdfReader(pdf_path)
-        if getattr(reader, "is_encrypted", False):
-            try:
-                reader.decrypt("")
-            except Exception:
-                return {}
-    except Exception:
-        return {}
+    except Exception as exc:
+        raise PdfExtractionError(pdf_path, f"{type(exc).__name__}: {exc}") from exc
+    if getattr(reader, "is_encrypted", False):
+        try:
+            decrypt_result = reader.decrypt("")
+        except Exception as exc:
+            raise PdfExtractionError(pdf_path, f"encrypted PDF, decrypt failed: {exc}") from exc
+        if not decrypt_result:
+            raise PdfExtractionError(
+                pdf_path, "PDF is password-protected and could not be opened with an empty password."
+            )
 
     need_appearances = False
     try:
@@ -385,7 +432,7 @@ def extract_pdf_form_fields(pdf_path: str) -> Dict[str, str]:
                     for f in fields_raw:
                         walk_field_hierarchy(f)
     except Exception:
-        pass
+        logger.exception("AcroForm field walk failed for %s; trying widget annotations", pdf_path)
 
     try:
         for page in reader.pages:
@@ -412,9 +459,10 @@ def extract_pdf_form_fields(pdf_path: str) -> Dict[str, str]:
                         val_v = inherited_v
                     _record_node(full_name, is_btn, val_v, val_as, opt_list, ap_states)
                 except Exception:
+                    logger.exception("Widget annotation unreadable in %s; skipping that widget", pdf_path)
                     continue
     except Exception:
-        pass
+        logger.exception("Widget annotation walk failed for %s", pdf_path)
 
     extracted: Dict[str, str] = {}
     for key, rec in field_records.items():
@@ -485,9 +533,34 @@ def extract_pdf_form_fields(pdf_path: str) -> Dict[str, str]:
             elif key not in extracted:
                 extracted[key] = ''
     except Exception:
-        pass
+        logger.exception("reader.get_fields() fallback failed for %s", pdf_path)
 
+    unknown = unknown_field_names(extracted)
+    if unknown:
+        logger.warning(
+            "%s: field(s) outside the canonical grammar, exported verbatim: %s",
+            pdf_path, ", ".join(unknown),
+        )
     return extracted
+
+
+def extract_pdf_form_fields_batch(
+    pdf_paths: List[str],
+) -> Tuple[Dict[str, Dict[str, str]], Dict[str, str]]:
+    """Extract many PDFs, returning (results, errors) keyed by path.
+
+    One unreadable file never silently vanishes: it lands in *errors* with
+    its filename and reason while the readable files still return fields.
+    """
+    results: Dict[str, Dict[str, str]] = {}
+    errors: Dict[str, str] = {}
+    for path in pdf_paths:
+        try:
+            results[path] = extract_pdf_form_fields(path)
+        except PdfExtractionError as exc:
+            errors[path] = str(exc)
+            logger.error("%s", exc)
+    return results, errors
 
 
 def extract_condition_from_fields(fields: Dict[str, str]) -> str:
@@ -522,12 +595,16 @@ def build_prefill_defaults(participant_id: str, fields: Dict[str, Any]) -> Dict[
 
 def inspect_pdf_raw_fields(pdf_path: str) -> List[Tuple[str, str, str, str, str, str]]:
     """Return raw diagnostic tuples (name, /FT, /V, /AS, /AP /N keys, extracted) for a PDF."""
-    reader = PdfReader(pdf_path)
+    _require_pypdf(pdf_path)
+    try:
+        reader = PdfReader(pdf_path)
+    except Exception as exc:
+        raise PdfExtractionError(pdf_path, f"{type(exc).__name__}: {exc}") from exc
     if getattr(reader, "is_encrypted", False):
         try:
             reader.decrypt("")
         except Exception:
-            pass
+            logger.warning("Could not decrypt %s for inspection", pdf_path)
     extracted = extract_pdf_form_fields(pdf_path)
     rows: List[Tuple[str, str, str, str, str, str]] = []
 

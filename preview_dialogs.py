@@ -1,3 +1,4 @@
+import logging
 import os
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -18,6 +19,8 @@ from config_utils import (
     strip_pid_from_stem,
 )
 from data_extraction import resolve_mapped_column_name
+
+logger = logging.getLogger(__name__)
 from pdf_handler import build_prefill_defaults, extract_pdf_form_fields
 
 
@@ -65,6 +68,7 @@ def show_batch_generation_prefill_dialog(
                 template_cache[template_path] = extract_pdf_form_fields(template_path)
             extracted_fields = dict(template_cache[template_path])
             if not extracted_fields:
+                logger.warning("%s: template has no PDF form fields", template_path)
                 continue
 
             defaults = build_prefill_defaults(participant_id, extracted_fields)

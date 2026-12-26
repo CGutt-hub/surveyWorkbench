@@ -1,5 +1,7 @@
 # Survey Workbench
 
+**Version 2.1.0** · Python 3.10+ · MIT License
+
 A desktop workbench for study coordinators and researchers. Prepare standardized participant folders with fillable PDF questionnaires, prefill initial values, and extract completed survey answers directly into Apache Parquet, Excel workbooks, CSV, TSV, or JSON masterfiles.
 
 ---
@@ -7,7 +9,7 @@ A desktop workbench for study coordinators and researchers. Prepare standardized
 ## 1. Overview & Key Features
 
 - **Multi-Format Masterfile Exports:**
-  - **Microsoft Excel (`.xlsx`, `.xls`):** Dedicated tabs per questionnaire type, placing each participant at their preassigned row (`x + 1`) and keeping schemas clean and isolated.
+  - **Microsoft Excel (`.xlsx`):** Dedicated tabs per questionnaire type, placing each participant at their preassigned row (`x + 1`) and keeping schemas clean and isolated. Export works **without an installed Excel** via `openpyxl`. Legacy `.xls` masterfiles can only be written via the optional `xlwings` extra with an installed Excel; otherwise convert the file to `.xlsx` first.
   - **Apache Parquet (`.parquet`):** High-speed columnar storage optimized for data science pipelines (Python, R, Polars, DuckDB, Julia).
   - **Delimited Text (`.csv`, `.tsv`, `.tab`):** Standard comma- or tab-separated tables with zero third-party dependencies.
   - **Structured JSON (`.json`):** Human-readable, structured data arrays.
@@ -19,11 +21,14 @@ A desktop workbench for study coordinators and researchers. Prepare standardized
 - **Consolidated Batch Processing & Interactive Selection:** Enter single IDs, paste multiple IDs, or import participant lists from text or CSV files. During extraction, an interactive checklist presents **all** participants in the batch (showing `New` vs `Already in Masterfile (will overwrite)`) so you can untick anyone you do not want to export.
 - **Unified Batch Preview Table:** Both folder generation and masterfile extraction open a single, consolidated table displaying all participants at once. Inspect and edit friendly header names and questionnaire answers before committing any changes.
 - **Safe Staging:** Prefill values and survey folders are validated in memory before any directory is modified on disk. If you cancel, nothing is touched.
+- **No Silent Data Loss:** Regenerating a participant folder moves the previous folder to a timestamped backup (`<pid>.backup-YYYYMMDD-HHMMSS`) instead of deleting it, and rolls back on failure. If an existing masterfile is corrupt or unreadable, the export aborts with a clear error and leaves the file untouched — it is never silently treated as empty or overwritten.
+- **Formula-Injection Safe:** Free text starting with `=`, `+`, `-`, or `@` is stored as text (not as a spreadsheet formula) in CSV/TSV/Excel exports; numeric values stay numeric.
+- **Export Provenance:** Every successful export appends a JSON line (timestamp, tool version, participants, sheets) to `<masterfile>_export.log` next to the masterfile; Parquet files also carry version/timestamp schema metadata, numeric `Check` columns as integers, and missing values as null.
 - **Collapsible Workspace & Dynamic Resizing:** Curator settings stay tucked inside a collapsible drawer, leaving a clean, compact window that automatically resizes to fit active study configurations.
 - **Cross-Project Field Mapping Import:** Instantly copy friendly column header names from any previously saved study profile via the `File -> Import Field Mapping` submenu.
 - **Natural Alphanumeric Sorting:** Columns and previews are sorted naturally (`Text1`, `Text2`, ..., `Text10`) instead of alphabetical order (`Text1`, `Text10`, `Text2`).
 - **Project Snapshotting:** Save and reload complete project setups (paths, templates, copy counts, custom column names, and condition orderings) to and from `survey_workbench.config`.
-- **Pre-Compiled & Cross-Platform:** Standalone Windows executable (.exe) ready to download without setup; native Linux binary easily built with Nuitka.
+- **Cross-Platform:** Runs from source on Windows, Linux, and macOS. No pre-compiled executable is shipped in this repository; build one locally with Nuitka (see section 7).
 - **Built-in Interactive Help & Diagnostics:** Hover tooltips, "What's This?" click mode, an in-app viewer for this manual, and **HELP -> Inspect PDF Form Fields...** to inspect raw PDF field states.
 
 ---
@@ -108,7 +113,7 @@ Tip: Go to **File -> Save Configuration** to save this setup (including field ma
 
 - **Sheet / File Base Naming:** Sheet names are derived directly from the PDF filename after stripping the participant ID prefix and any trailing copy indices (e.g., `WaS3_001_nasa_1.pdf`, `WaS3_001_nasa_2.pdf` -> sheet `nasa`; `WaS3_002_you_are_an_idiot_34.pdf` -> sheet `you_are_an_idiot`).
 - **Multi-Copy Horizontal Appending:** Multiple PDFs sharing the same base name (`nasa_1`, `nasa_2`, `nasa_3`, ...) are appended horizontally in the **same row** on the same sheet—never as separate sheets—ordered by `con` (when present) or copy number.
-- **Excel (`.xlsx`, `.xls`):**
+- **Excel (`.xlsx`; legacy `.xls` only via optional xlwings + installed Excel):**
   - Each questionnaire base name is matched case-insensitively to an existing worksheet (or creates a new one if absent).
   - Participant `x` (determined by the trailing/single number in the ID, e.g., `1`, `P001`, `WaS3_001` -> `1`) is written directly into their preassigned row **`x + 1`** (leaving skipped participant rows empty instead of shifting rows up). Non-numeric IDs are appended after the last occupied row.
 - **Parquet (`.parquet`):** Automatically creates partitioned parquet tables named `<masterfile>_<survey_name>.parquet`.
@@ -120,10 +125,10 @@ Tip: Go to **File -> Save Configuration** to save this setup (including field ma
 ## 6. Technical Specifications & Source Layout
 
 - **Supported OS:** Windows 10/11, Linux, macOS
-- **Python Runtime:** Python 3.9 through 3.13
+- **Python Runtime:** Python 3.10 or newer (the code uses `re.Match[str]`-style annotations)
 - **GUI Framework:** PyQt5
 - **PDF Processing:** pypdf (AcroForm, widget annotations, `/NeedAppearances`, indirect object trees)
-- **Masterfile Formats:** Apache Parquet (`.parquet`), Excel (`.xlsx`, `.xls`), CSV (`.csv`), TSV (`.tsv`), JSON (`.json`)
+- **Masterfile Formats:** Apache Parquet (`.parquet`), Excel (`.xlsx` via openpyxl, no installed Excel needed; legacy `.xls` only via optional xlwings + installed Excel), CSV (`.csv`), TSV (`.tsv`/`.tab`), JSON (`.json`)
 - **Parquet Engine:** `pyarrow` (recommended) or `pandas`
 - **Configuration File:** `survey_workbench.config` (stored in application root)
 - **Standalone Builds:** Nuitka (portable .exe on Windows / ELF binary on Linux)
@@ -141,14 +146,20 @@ Tip: Go to **File -> Save Configuration** to save this setup (including field ma
 
 To install all dependencies:
 ```bash
-pip install pyarrow xlwings pypdf PyQt5
+pip install -r requirements.txt
+```
+(`xlwings` is an optional extra in `requirements.txt`, only needed for legacy `.xls` masterfiles with an installed Excel.)
+
+Run the GUI-free test suite:
+```bash
+python -m unittest discover -s tests -v
 ```
 
 ---
 
 ## 7. Compilation with Nuitka
 
-Run from the folder containing `survey_workbench.py`, its companion `.py` modules, and `README.md` (Nuitka automatically bundles all imported local modules):
+No compiled executable is distributed in this repository (binaries and `*.dist/` build folders are git-ignored). To build one yourself, install Nuitka (`pip install nuitka`) and run from the folder containing `survey_workbench.py`, its companion `.py` modules, and `README.md` (Nuitka automatically bundles all imported local modules):
 
 ### Windows Build Command:
 ```cmd
